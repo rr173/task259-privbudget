@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"task259-rpkivalid/internal/model"
 	"task259-rpkivalid/internal/store"
 )
 
@@ -120,4 +121,115 @@ func TestRevocationFlipsVerdict(t *testing.T) {
 		t.Fatalf("expected cert_revoked, got %+v", res[0])
 	}
 	_ = roa
+}
+
+// TestRevocationDoesNotRetroactivelyInvalidateLockedSnapshot reproduces the
+// historical-revalidation bug: a security engineer locks the verification
+// moment and completes validation while the route is still authorized; the
+// signing certificate is revoked only afterwards. Re-verifying that historical
+// snapshot must keep its original "valid" verdict, because the revocation had
+// not yet happened at the locked moment. A real-time coverage query (no locked
+// moment) must still recognise the revocation.
+func TestRevocationDoesNotRetroactivelyInvalidateLockedSnapshot(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	svc := New(st)
+	now := time.Now().UTC()
+
+	snap, err := svc.CreateSnapshot("historical")
+	if err != nil {
+		t.Fatalf("create snapshot: %v", err)
+	}
+	svc.AddCertificate("ROOT", "ROOT", now.Add(-2*time.Hour), now.Add(2*time.Hour), true)
+	inter, _ := svc.AddCertificate("INT", "ROOT", now.Add(-2*time.Hour), now.Add(2*time.Hour), false)
+	roa, _ := svc.AddROA("10.0.0.0/16", 28, "65001", inter.ID, now.Add(-2*time.Hour), now.Add(2*time.Hour))
+	if _, err := svc.AddAnnouncement(snap.ID, "10.0.0.0/24", "65001"); err != nil {
+		t.Fatalf("add announcement: %v", err)
+	}
+
+	// Lock the verification moment five minutes in the past, then verify there.
+	lockedMoment := now.Add(-5 * time.Minute)
+	if err := svc.LockMoment(snap.ID, lockedMoment); err != nil {
+		t.Fatalf("lock moment: %v", err)
+	}
+	res, err := svc.Verify(snap.ID)
+	if err != nil {
+		t.Fatalf("verify: %v", err)
+	}
+	if len(res) != 1 || !res[0].Valid {
+		t.Fatalf("expected valid at locked moment before revocation, got %+v", res)
+	}
+
+	// Now revoke the signing certificate (RevokedAt ~= now, strictly after the
+	// locked moment) and re-run verification of the same historical snapshot.
+	if err := svc.RevokeCertificate(inter.ID, "key compromise"); err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	res, err = svc.Verify(snap.ID)
+	if err != nil {
+		t.Fatalf("re-verify: %v", err)
+	}
+	if len(res) != 1 {
+		t.Fatalf("expected one result, got %+v", res)
+	}
+	if !res[0].Valid {
+		t.Fatalf("historical (locked-before-revocation) snapshot must stay valid, got %+v", res[0])
+	}
+
+	// Read-only recompute and per-announcement coverage must agree for the
+	// historical moment, while a real-time query (fresh snapshot, no moment)
+	// must still see the revocation.
+	computed, err := svc.ComputeResults(snap.ID)
+	if err != nil {
+		t.Fatalf("compute: %v", err)
+	}
+	if !computed[0].Valid {
+		t.Fatalf("ComputeResults must keep locked-moment verdict valid, got %+v", computed[0])
+	}
+
+	// Real-time: a snapshot with no locked moment validates at now, where the
+	// revocation is in effect.
+	liveSnap, _ := svc.CreateSnapshot("live")
+	svc.AddAnnouncement(liveSnap.ID, "10.0.0.0/24", "65001")
+	liveRes, err := svc.Verify(liveSnap.ID)
+	if err != nil {
+		t.Fatalf("live verify: %v", err)
+	}
+	if liveRes[0].Valid || liveRes[0].Reason != "cert_revoked" {
+		t.Fatalf("real-time verification must recognise the revocation, got %+v", liveRes[0])
+	}
+	_ = roa
+}
+
+// TestRevocationMapsBoundary checks the exact moment semantics: a revocation
+// is in effect at and after its RevokedAt, and excluded strictly before it.
+func TestRevocationMapsBoundary(t *testing.T) {
+	revokeAt := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	revs := []*model.Revocation{
+		{ID: "r1", Kind: "cert", TargetID: "c-old", RevokedAt: revokeAt.Add(-time.Hour)},
+		{ID: "r2", Kind: "cert", TargetID: "c-now", RevokedAt: revokeAt},
+		{ID: "r3", Kind: "roa", TargetID: "roa-future", RevokedAt: revokeAt.Add(time.Hour)},
+	}
+
+	// One minute before the boundary revocation: only the old one applies.
+	certs, roas := revocationMaps(revs, revokeAt.Add(-time.Minute))
+	if !certs["c-old"] || certs["c-now"] || len(certs) != 1 || len(roas) != 0 {
+		t.Fatalf("before boundary: certs=%v roas=%v", certs, roas)
+	}
+
+	// Exactly at the boundary: the now-revoked cert also applies; the future
+	// ROA revocation still does not.
+	certs, roas = revocationMaps(revs, revokeAt)
+	if !certs["c-old"] || !certs["c-now"] || len(certs) != 2 || roas["roa-future"] || len(roas) != 0 {
+		t.Fatalf("at boundary: certs=%v roas=%v", certs, roas)
+	}
+
+	// After the boundary: everything is in effect.
+	certs, roas = revocationMaps(revs, revokeAt.Add(time.Hour))
+	if !certs["c-old"] || !certs["c-now"] || len(certs) != 2 || !roas["roa-future"] || len(roas) != 1 {
+		t.Fatalf("after boundary: certs=%v roas=%v", certs, roas)
+	}
 }

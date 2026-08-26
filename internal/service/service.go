@@ -43,6 +43,30 @@ func validASN(asn string) bool {
 	return true
 }
 
+// revocationMaps builds the cert/ROA revocation sets that are in effect at the
+// verification moment. A revocation only takes effect at and after the instant
+// it occurred, so a revocation whose RevokedAt is still in the future relative
+// to a locked historical moment is excluded — re-verifying a snapshot that was
+// locked (and verified valid) before the revocation must keep its original
+// verdict. A real-time verification (moment ~= now) sees every revocation that
+// has already happened. The boundary moment == RevokedAt is treated as revoked.
+func revocationMaps(revs []*model.Revocation, moment time.Time) (revokedCerts, revokedROAs map[string]bool) {
+	revokedCerts = map[string]bool{}
+	revokedROAs = map[string]bool{}
+	for _, rv := range revs {
+		if moment.Before(rv.RevokedAt) {
+			continue // revocation happens after the verification moment
+		}
+		switch rv.Kind {
+		case "cert":
+			revokedCerts[rv.TargetID] = true
+		case "roa":
+			revokedROAs[rv.TargetID] = true
+		}
+	}
+	return revokedCerts, revokedROAs
+}
+
 // ---- Snapshot -------------------------------------------------------------
 
 func (s *Service) CreateSnapshot(name string) (*model.RouteSnapshot, error) {
@@ -257,19 +281,11 @@ func (s *Service) computeResults(snapshotID string) ([]model.AuthorizationResult
 		byID[c.ID] = c
 		bySubject[c.SubjectKeyID] = c
 	}
-	revokedCerts := map[string]bool{}
-	revokedROAs := map[string]bool{}
-	for _, rv := range revs {
-		if rv.Kind == "cert" {
-			revokedCerts[rv.TargetID] = true
-		} else if rv.Kind == "roa" {
-			revokedROAs[rv.TargetID] = true
-		}
-	}
 	moment := time.Now().UTC()
 	if snap.Moment != nil {
 		moment = *snap.Moment
 	}
+	revokedCerts, revokedROAs := revocationMaps(revs, moment)
 	var results []model.AuthorizationResult
 	for _, a := range anns {
 		if a.Status == model.AnnDuplicate {
@@ -314,19 +330,11 @@ func (s *Service) CoverageForAnnouncement(annID string) (*model.AuthorizationRes
 		byID[c.ID] = c
 		bySubject[c.SubjectKeyID] = c
 	}
-	revokedCerts := map[string]bool{}
-	revokedROAs := map[string]bool{}
-	for _, rv := range revs {
-		if rv.Kind == "cert" {
-			revokedCerts[rv.TargetID] = true
-		} else if rv.Kind == "roa" {
-			revokedROAs[rv.TargetID] = true
-		}
-	}
 	moment := time.Now().UTC()
 	if snap, err := s.store.Snapshots().Get(a.SnapshotID); err == nil && snap.Moment != nil {
 		moment = *snap.Moment
 	}
+	revokedCerts, revokedROAs := revocationMaps(revs, moment)
 	res := coverage.Determine(*a, roas, byID, bySubject, revokedCerts, revokedROAs, moment)
 	return &res, nil
 }

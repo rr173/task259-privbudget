@@ -12,8 +12,11 @@ import (
 
 // Classify returns the ROAs that both cover the announcement prefix (prefix
 // containment), match its origin ASN, and satisfy the max-length constraint,
-// given the verification moment. revokedROAs maps roa.ID -> true when revoked.
-// When no ROA qualifies, a specific failure reason is returned:
+// given the verification moment. revokedROAs maps roa.ID -> true when revoked;
+// the caller is expected to have time-filtered it so it only contains
+// revocations that have taken effect at or before the verification moment
+// (revoking a ROA later must not retroactively invalidate a snapshot locked
+// earlier). When no ROA qualifies, a specific failure reason is returned:
 //
 //	no_covering_roa   – no ROA prefix contains the announcement
 //	asn_mismatch      – covering ROAs exist but none match the origin ASN
@@ -25,7 +28,7 @@ func Classify(ann model.Announcement, roas []*model.ROA, revokedROAs map[string]
 	}
 	var covering []*model.ROA
 	for _, r := range roas {
-		if revokedROAs[r.ID] || r.Status != model.ROAActive {
+		if revokedROAs[r.ID] {
 			continue
 		}
 		if moment.Before(r.NotBefore) || moment.After(r.NotAfter) {
