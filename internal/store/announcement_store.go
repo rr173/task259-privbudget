@@ -36,7 +36,7 @@ func (st *AnnouncementStore) Create(a *model.Announcement) error {
 func (st *AnnouncementStore) ExistsDuplicate(snapshotID, prefix, asn string) (bool, error) {
 	var n int
 	err := st.s.db.QueryRow(
-		`SELECT COUNT(1) FROM announcements WHERE snapshot_id=? AND prefix=?`,
+		`SELECT COUNT(1) FROM announcements WHERE snapshot_id=? AND prefix=? AND asn=?`,
 		snapshotID, prefix, asn).Scan(&n)
 	if err != nil {
 		return false, err
