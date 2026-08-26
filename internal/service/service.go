@@ -238,12 +238,22 @@ func (s *Service) GetCertificate(id string) (*model.Certificate, error) {
 // computeResults evaluates every announcement in the snapshot without writing,
 // so it can be reused by both Verify and CreateConclusion.
 func (s *Service) computeResults(snapshotID string) ([]model.AuthorizationResult, error) {
-	if _, err := s.store.Snapshots().Get(snapshotID); err != nil {
+	snap, err := s.store.Snapshots().Get(snapshotID)
+	if err != nil {
 		return nil, err
 	}
 	anns, err := s.store.Announcements().ListBySnapshot(snapshotID)
 	if err != nil {
 		return nil, err
+	}
+	// Certificate validity is judged at the snapshot's frozen verification
+	// moment when one is locked, so reopening a historical snapshot never
+	// re-evaluates a since-expired certificate as expired. A snapshot with no
+	// locked moment is verified against the live clock, which still surfaces
+	// already-expired certificates in real-time verification.
+	moment := time.Now().UTC()
+	if snap.Moment != nil {
+		moment = *snap.Moment
 	}
 	roas, err := s.store.ROAs().List()
 	if err != nil {
@@ -263,7 +273,6 @@ func (s *Service) computeResults(snapshotID string) ([]model.AuthorizationResult
 		byID[c.ID] = c
 		bySubject[c.SubjectKeyID] = c
 	}
-	moment := time.Now().UTC()
 	revokedCerts := map[string]time.Time{}
 	revokedROAs := map[string]time.Time{}
 	for _, rv := range revs {
