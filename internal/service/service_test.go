@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"task259-rpkivalid/internal/model"
 	"task259-rpkivalid/internal/store"
 )
 
@@ -120,4 +121,61 @@ func TestRevocationFlipsVerdict(t *testing.T) {
 		t.Fatalf("expected cert_revoked, got %+v", res[0])
 	}
 	_ = roa
+}
+
+// TestASNNormalization locks in the bug where an announcement submitted with a
+// differently-written but equivalent ASN ("AS65001") failed to match a ROA
+// registered in canonical asplain form ("65001"), producing a spurious
+// asn_mismatch. Both sides must be normalized to the same canonical form.
+func TestASNNormalization(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	svc := New(st)
+	now := time.Now().UTC()
+
+	snap, _ := svc.CreateSnapshot("asn-norm")
+	svc.AddCertificate("ROOT", "ROOT", now.Add(-time.Hour), now.Add(time.Hour), true)
+	inter, _ := svc.AddCertificate("INT", "ROOT", now.Add(-time.Hour), now.Add(time.Hour), false)
+
+	// ROA origin registered in canonical asplain form ("65001").
+	roa, err := svc.AddROA("10.0.0.0/16", 24, "65001", inter.ID, now.Add(-time.Hour), now.Add(time.Hour))
+	if err != nil {
+		t.Fatalf("add roa: %v", err)
+	}
+	if roa.ASN != "65001" {
+		t.Fatalf("roa asn not canonicalized: %q", roa.ASN)
+	}
+
+	// Announcement submitted with the AS-prefix form ("AS65001") — equivalent.
+	ann, err := svc.AddAnnouncement(snap.ID, "10.0.0.0/24", "AS65001")
+	if err != nil {
+		t.Fatalf("add announcement: %v", err)
+	}
+	if ann.ASN != "65001" {
+		t.Fatalf("announcement asn not canonicalized: %q (expected 65001)", ann.ASN)
+	}
+
+	res, err := svc.Verify(snap.ID)
+	if err != nil {
+		t.Fatalf("verify: %v", err)
+	}
+	if len(res) != 1 || !res[0].Valid || res[0].Reason != "valid" {
+		t.Fatalf("expected valid match across equivalent ASN forms, got %+v", res)
+	}
+	if res[0].ROAID != roa.ID {
+		t.Fatalf("expected match to roa %s, got %s", roa.ID, res[0].ROAID)
+	}
+
+	// Idempotency: the same (snapshot,prefix,asn) under yet another equivalent
+	// form must be flagged duplicate, not a fresh announcement.
+	dup, err := svc.AddAnnouncement(snap.ID, "10.0.0.0/24", "as65001")
+	if err != nil {
+		t.Fatalf("add duplicate announcement: %v", err)
+	}
+	if dup.Status != model.AnnDuplicate {
+		t.Fatalf("expected duplicate across equivalent ASN forms, got %s", dup.Status)
+	}
 }

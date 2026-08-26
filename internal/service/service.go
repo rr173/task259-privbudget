@@ -110,6 +110,14 @@ func (s *Service) AddAnnouncement(snapshotID, prefix, asn string) (*model.Announ
 	if !validASN(asn) {
 		return nil, model.ErrInvalidASN
 	}
+	// Normalize the ASN to its canonical asplain form (e.g. "AS65001" -> "65001")
+	// before storage and duplicate detection. AddROA already canonicalizes the
+	// ROA's origin ASN, so announcements must follow the same rule; otherwise an
+	// equivalent but differently-written announcement ASN ("AS65001") would never
+	// equal the stored ROA ASN ("65001") during roa.Classify's string comparison,
+	// yielding a spurious asn_mismatch. Canonicalizing both sides also makes
+	// duplicate detection form-insensitive for the same (snapshot,prefix,asn).
+	asn = canonicalASN(asn)
 	dup, err := s.store.Announcements().ExistsDuplicate(snapshotID, prefix, asn)
 	if err != nil {
 		return nil, err
