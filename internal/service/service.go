@@ -451,50 +451,6 @@ func (s *Service) ListConclusions() ([]*model.VerificationConclusion, error) {
 }
 
 
-func (s *Service) computeResultsLive(snapshotID string) ([]model.AuthorizationResult, error) {
-	anns, err := s.store.Announcements().ListBySnapshot(snapshotID)
-	if err != nil {
-		return nil, err
-	}
-	roas, err := s.store.ROAs().List()
-	if err != nil {
-		return nil, err
-	}
-	certs, err := s.store.Certificates().List()
-	if err != nil {
-		return nil, err
-	}
-	revs, err := s.store.Revocations().List()
-	if err != nil {
-		return nil, err
-	}
-	byID := map[string]*model.Certificate{}
-	bySubject := map[string]*model.Certificate{}
-	for _, c := range certs {
-		byID[c.ID] = c
-		bySubject[c.SubjectKeyID] = c
-	}
-	moment := time.Now().UTC()
-	revokedCerts := map[string]time.Time{}
-	revokedROAs := map[string]time.Time{}
-	for _, rv := range revs {
-		if rv.Kind == "cert" {
-			revokedCerts[rv.TargetID] = rv.RevokedAt
-		} else if rv.Kind == "roa" {
-			revokedROAs[rv.TargetID] = rv.RevokedAt
-		}
-	}
-	var results []model.AuthorizationResult
-	for _, a := range anns {
-		if a.Status == model.AnnDuplicate {
-			results = append(results, model.AuthorizationResult{AnnouncementID: a.ID, Valid: false, Reason: "duplicate"})
-			continue
-		}
-		results = append(results, coverage.Determine(*a, roas, byID, bySubject, revokedCerts, revokedROAs, moment))
-	}
-	return results, nil
-}
-
 // ---- Self-check ------------------------------------------------------------
 
 // SelfCheck runs internal consistency checks and returns a status report.
@@ -503,13 +459,16 @@ func (s *Service) SelfCheck() (map[string]interface{}, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Recompute each verified snapshot's verdict and flag drift.
+	// Recompute each verified snapshot's verdict at its locked moment and
+	// flag drift. Like the formal Verify/CreateConclusion paths, the moment is
+	// the snapshot's locked instant (or now if never locked), so a cert that
+	// later expires on the wall clock cannot spuriously flip a stored verdict.
 	drift := 0
 	for _, snap := range snaps {
 		if snap.Status != model.SnapshotValid && snap.Status != model.SnapshotInvalid {
 			continue
 		}
-		results, err := s.computeResultsLive(snap.ID)
+		results, err := s.computeResults(snap.ID)
 		if err != nil {
 			return nil, err
 		}
