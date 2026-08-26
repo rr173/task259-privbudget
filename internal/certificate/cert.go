@@ -41,7 +41,10 @@ func ValidateChain(startCertID string, byID map[string]*model.Certificate, bySub
 
 // ValidateChainAt validates a chain against revocations known at their event
 // times. A revocation is effective only when its timestamp is not after the
-// requested verification moment.
+// requested verification moment. Every certificate on the path — the leaf
+// signing certificate and each intermediate up to the trust anchor — must be
+// unrevoked (and unexpired); a revoked intermediate invalidates the whole
+// authorization even when the leaf itself is still valid.
 func ValidateChainAt(startCertID string, byID map[string]*model.Certificate, bySubject map[string]*model.Certificate, revoked map[string]time.Time, moment time.Time) ([]string, error) {
 	if startCertID == "" {
 		return nil, &VerifyError{"chain_incomplete", "missing signing certificate"}
@@ -50,9 +53,6 @@ func ValidateChainAt(startCertID string, byID map[string]*model.Certificate, byS
 	if !ok {
 		return nil, &VerifyError{"chain_incomplete", "signing certificate not found"}
 	}
-	if revokedAt, ok := revoked[startCertID]; ok && !revokedAt.After(moment) {
-		return nil, &VerifyError{"cert_revoked", "certificate is revoked"}
-	}
 	visited := map[string]bool{}
 	steps := []string{}
 	for i := 0; i <= len(byID); i++ {
@@ -60,6 +60,12 @@ func ValidateChainAt(startCertID string, byID map[string]*model.Certificate, byS
 			return steps, &VerifyError{"chain_cycle", "certificate chain contains a cycle"}
 		}
 		visited[cur.ID] = true
+		// Revocation applies to every link on the path: a revoked intermediate
+		// breaks the chain just as a revoked leaf does, regardless of whether
+		// the leaf signing certificate itself is still valid.
+		if revokedAt, ok := revoked[cur.ID]; ok && !revokedAt.After(moment) {
+			return steps, &VerifyError{"cert_revoked", "certificate is revoked"}
+		}
 		if moment.Before(cur.NotBefore) || moment.After(cur.NotAfter) {
 			return steps, &VerifyError{"cert_expired", "certificate expired at verification moment"}
 		}

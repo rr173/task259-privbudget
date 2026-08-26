@@ -64,6 +64,34 @@ func TestRevoked(t *testing.T) {
 	}
 }
 
+// TestRevokedIntermediate verifies that revoking a certificate anywhere along
+// the chain — not just the leaf signing certificate — invalidates the
+// authorization. The leaf (c-int) is left valid; the intermediate above it
+// (c-mid) is revoked. The verdict must still be cert_revoked.
+func TestRevokedIntermediate(t *testing.T) {
+	now := time.Now()
+	root := mkCert("c-root", "ROOT", "ROOT", true, now.Add(-time.Hour), now.Add(time.Hour))
+	mid := mkCert("c-mid", "MID", "ROOT", false, now.Add(-time.Hour), now.Add(time.Hour))
+	leaf := mkCert("c-int", "INT", "MID", false, now.Add(-time.Hour), now.Add(time.Hour))
+	byID, bySubject := buildMaps(root, mid, leaf)
+
+	// Leaf is valid on its own; only the intermediate MID is revoked.
+	if _, err := ValidateChain("c-int", byID, bySubject, map[string]bool{}, now); err != nil {
+		t.Fatalf("expected valid chain without revocation, got %v", err)
+	}
+
+	revoked := map[string]bool{"c-mid": true}
+	steps, err := ValidateChain("c-int", byID, bySubject, revoked, now)
+	if err == nil || err.(*VerifyError).Kind != "cert_revoked" {
+		t.Fatalf("expected cert_revoked for revoked intermediate, got %v", err)
+	}
+	// Steps collected before the revoked intermediate was reached must be
+	// returned so callers can still inspect the partial path.
+	if len(steps) == 0 || steps[0] != "INT" {
+		t.Fatalf("expected partial chain starting at INT, got %v", steps)
+	}
+}
+
 func TestIncomplete(t *testing.T) {
 	now := time.Now()
 	inter := mkCert("c-int", "INT", "MISSING", false, now.Add(-time.Hour), now.Add(time.Hour))
