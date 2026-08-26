@@ -30,7 +30,7 @@ func (st *ROAStore) Create(r *model.ROA) error {
 // end-to-end scenario where tightening max-length flips a verdict).
 func (st *ROAStore) Update(id string, maxLength int, status model.ROAStatus) error {
 	_, err := st.s.db.Exec(
-		`UPDATE roas SET prefix_len=?, status=? WHERE id=?`, maxLength, string(status), id)
+		`UPDATE roas SET max_length=?, status=? WHERE id=?`, maxLength, string(status), id)
 	return err
 }
 
