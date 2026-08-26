@@ -121,3 +121,73 @@ func TestRevocationFlipsVerdict(t *testing.T) {
 	}
 	_ = roa
 }
+
+// TestCoverageHonoursLockedMoment is the regression test for the bug where the
+// single-route coverage query (GET /api/coverage/:announcementId) ignored the
+// snapshot's locked verification moment and re-evaluated at time.Now(), so it
+// disagreed with the batch verification result for the same announcement.
+//
+// Scenario: an otherwise-valid announcement whose signing certificate expires
+// shortly after a frozen moment. Batch verification honours the locked moment and
+// returns valid; the coverage query must agree. Before the fix the coverage query
+// evaluated at the real clock and returned cert_expired.
+func TestCoverageHonoursLockedMoment(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	svc := New(st)
+
+	now := time.Now().UTC()
+	// The frozen moment sits safely inside every certificate's validity window,
+	// but the certificates expire before the real clock reaches "now". This is
+	// what makes the bug observable: batch verification honours the frozen moment
+	// (valid), while the pre-fix coverage query evaluated at time.Now() (expired).
+	frozen := now.Add(-30 * time.Minute)
+	certNotAfter := frozen.Add(15 * time.Minute) // after the frozen moment, before now
+
+	snap, err := svc.CreateSnapshot("locked-snapshot")
+	if err != nil {
+		t.Fatalf("create snapshot: %v", err)
+	}
+	if err := svc.LockMoment(snap.ID, frozen); err != nil {
+		t.Fatalf("lock moment: %v", err)
+	}
+
+	root, err := svc.AddCertificate("ROOT", "ROOT", frozen.Add(-time.Hour), certNotAfter, true)
+	if err != nil {
+		t.Fatalf("add root cert: %v", err)
+	}
+	inter, err := svc.AddCertificate("INT", "ROOT", frozen.Add(-time.Hour), certNotAfter, false)
+	if err != nil {
+		t.Fatalf("add intermediate cert: %v", err)
+	}
+	_, _ = root, inter
+
+	if _, err := svc.AddROA("10.0.0.0/16", 28, "65001", inter.ID, frozen.Add(-time.Hour), certNotAfter); err != nil {
+		t.Fatalf("add roa: %v", err)
+	}
+	ann, err := svc.AddAnnouncement(snap.ID, "10.0.0.0/24", "65001")
+	if err != nil {
+		t.Fatalf("add announcement: %v", err)
+	}
+
+	// Batch verification evaluates at the locked moment -> valid.
+	batch, err := svc.Verify(snap.ID)
+	if err != nil {
+		t.Fatalf("verify: %v", err)
+	}
+	if len(batch) != 1 || !batch[0].Valid || batch[0].Reason != "valid" {
+		t.Fatalf("expected batch valid at locked moment, got %+v", batch)
+	}
+
+	// The single-route coverage query must agree with the batch verdict.
+	cov, err := svc.CoverageForAnnouncement(ann.ID)
+	if err != nil {
+		t.Fatalf("coverage: %v", err)
+	}
+	if !cov.Valid || cov.Reason != batch[0].Reason || cov.ROAID != batch[0].ROAID {
+		t.Fatalf("coverage query disagrees with batch result: batch=%+v cov=%+v", batch[0], *cov)
+	}
+}

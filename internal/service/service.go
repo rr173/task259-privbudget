@@ -235,14 +235,26 @@ func (s *Service) GetCertificate(id string) (*model.Certificate, error) {
 
 // ---- Verification ----------------------------------------------------------
 
-// computeResults evaluates every announcement in the snapshot without writing,
-// so it can be reused by both Verify and CreateConclusion.
-func (s *Service) computeResults(snapshotID string) ([]model.AuthorizationResult, error) {
+// verifyContext bundles the read-only ROA / certificate / revocation state and
+// the resolved verification moment needed to authorize a single announcement.
+// It is shared by the batch path (Verify / CreateConclusion via computeResults)
+// and the single-route coverage query (CoverageForAnnouncement) so the two
+// evaluate identically.
+type verifyContext struct {
+	roas         []*model.ROA
+	byID         map[string]*model.Certificate
+	bySubject    map[string]*model.Certificate
+	revokedCerts map[string]time.Time
+	revokedROAs  map[string]time.Time
+	moment       time.Time
+}
+
+// buildVerifyContext loads the full ROA / certificate / revocation state and
+// resolves the verification moment for a snapshot: the frozen moment recorded
+// by LockMoment when one is set, otherwise the current instant. This is the
+// single place the locked moment is applied, so every caller honours it.
+func (s *Service) buildVerifyContext(snapshotID string) (*verifyContext, error) {
 	snap, err := s.store.Snapshots().Get(snapshotID)
-	if err != nil {
-		return nil, err
-	}
-	anns, err := s.store.Announcements().ListBySnapshot(snapshotID)
 	if err != nil {
 		return nil, err
 	}
@@ -264,10 +276,6 @@ func (s *Service) computeResults(snapshotID string) ([]model.AuthorizationResult
 		byID[c.ID] = c
 		bySubject[c.SubjectKeyID] = c
 	}
-	moment := time.Now().UTC()
-	if snap.Moment != nil {
-		moment = *snap.Moment
-	}
 	revokedCerts := map[string]time.Time{}
 	revokedROAs := map[string]time.Time{}
 	for _, rv := range revs {
@@ -277,15 +285,41 @@ func (s *Service) computeResults(snapshotID string) ([]model.AuthorizationResult
 			revokedROAs[rv.TargetID] = rv.RevokedAt
 		}
 	}
+	moment := time.Now().UTC()
+	if snap.Moment != nil {
+		moment = *snap.Moment
+	}
+	return &verifyContext{
+		roas: roas, byID: byID, bySubject: bySubject,
+		revokedCerts: revokedCerts, revokedROAs: revokedROAs, moment: moment,
+	}, nil
+}
+
+// authorizeAnnouncement computes the verdict for one announcement under the
+// given context. Duplicate announcements are reported as a non-valid "duplicate"
+// verdict, matching the batch verification path, so the single-route coverage
+// query never disagrees with the batch result for the same announcement.
+func authorizeAnnouncement(a model.Announcement, ctx *verifyContext) model.AuthorizationResult {
+	if a.Status == model.AnnDuplicate {
+		return model.AuthorizationResult{AnnouncementID: a.ID, Valid: false, Reason: "duplicate"}
+	}
+	return coverage.Determine(a, ctx.roas, ctx.byID, ctx.bySubject, ctx.revokedCerts, ctx.revokedROAs, ctx.moment)
+}
+
+// computeResults evaluates every announcement in the snapshot without writing,
+// so it can be reused by both Verify and CreateConclusion.
+func (s *Service) computeResults(snapshotID string) ([]model.AuthorizationResult, error) {
+	anns, err := s.store.Announcements().ListBySnapshot(snapshotID)
+	if err != nil {
+		return nil, err
+	}
+	ctx, err := s.buildVerifyContext(snapshotID)
+	if err != nil {
+		return nil, err
+	}
 	var results []model.AuthorizationResult
 	for _, a := range anns {
-		if a.Status == model.AnnDuplicate {
-			results = append(results, model.AuthorizationResult{
-				AnnouncementID: a.ID, Valid: false, Reason: "duplicate",
-			})
-			continue
-		}
-		results = append(results, coverage.Determine(*a, roas, byID, bySubject, revokedCerts, revokedROAs, moment))
+		results = append(results, authorizeAnnouncement(*a, ctx))
 	}
 	return results, nil
 }
@@ -298,40 +332,21 @@ func (s *Service) ComputeResults(snapshotID string) ([]model.AuthorizationResult
 
 // CoverageForAnnouncement returns the authorization verdict for a single
 // announcement (used by GET /api/coverage/:announcementId).
+//
+// It evaluates the announcement under the same verifyContext — the same ROA /
+// certificate / revocation state and the snapshot's frozen verification moment —
+// as the batch path (Verify / CreateConclusion), so the single-route verdict
+// cannot disagree with the snapshot's locked-time batch result.
 func (s *Service) CoverageForAnnouncement(annID string) (*model.AuthorizationResult, error) {
 	a, err := s.store.Announcements().Get(annID)
 	if err != nil {
 		return nil, err
 	}
-	roas, err := s.store.ROAs().List()
+	ctx, err := s.buildVerifyContext(a.SnapshotID)
 	if err != nil {
 		return nil, err
 	}
-	certs, err := s.store.Certificates().List()
-	if err != nil {
-		return nil, err
-	}
-	revs, err := s.store.Revocations().List()
-	if err != nil {
-		return nil, err
-	}
-	byID := map[string]*model.Certificate{}
-	bySubject := map[string]*model.Certificate{}
-	for _, c := range certs {
-		byID[c.ID] = c
-		bySubject[c.SubjectKeyID] = c
-	}
-	revokedCerts := map[string]time.Time{}
-	revokedROAs := map[string]time.Time{}
-	for _, rv := range revs {
-		if rv.Kind == "cert" {
-			revokedCerts[rv.TargetID] = rv.RevokedAt
-		} else if rv.Kind == "roa" {
-			revokedROAs[rv.TargetID] = rv.RevokedAt
-		}
-	}
-	moment := time.Now().UTC()
-	res := coverage.Determine(*a, roas, byID, bySubject, revokedCerts, revokedROAs, moment)
+	res := authorizeAnnouncement(*a, ctx)
 	return &res, nil
 }
 
